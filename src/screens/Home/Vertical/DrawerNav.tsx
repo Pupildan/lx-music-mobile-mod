@@ -117,10 +117,11 @@ export default memo(() => {
         backHome()
         return
       case 'nav_download':
-        global.app_event.changeMenuVisible(false)
+        // 先 push 再关抽屉：先关会被压顶的下载页打断原生关闭动画，返回后抽屉进入坏状态（变暗卡死）
         if (commonState.componentIds.home) {
           navigations.pushDownloadScreen(commonState.componentIds.home)
         }
+        global.app_event.changeMenuVisible(false)
         return
     }
 

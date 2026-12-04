@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useImperativeHandle, useRef, useState } from 'react'
+import { cloneElement, forwardRef, isValidElement, useCallback, useImperativeHandle, useRef, useState } from 'react'
 import { DrawerLayoutAndroid, type DrawerLayoutAndroidProps, View, type LayoutChangeEvent } from 'react-native'
 // import { getWindowSise } from '@/utils/tools'
 import { usePageVisible } from '@/store/common/hook'
@@ -16,10 +16,12 @@ export interface DrawerLayoutFixedType {
   fixWidth: () => void
 }
 
-const DrawerLayoutFixed = forwardRef<DrawerLayoutFixedType, Props>(({ visibleNavNames, widthPercentage, widthPercentageMax, children, ...props }, ref) => {
+const DrawerLayoutFixed = forwardRef<DrawerLayoutFixedType, Props>(({ visibleNavNames, widthPercentage, widthPercentageMax, children, renderNavigationView, ...props }, ref) => {
   const drawerLayoutRef = useRef<DrawerLayoutAndroid>(null)
   const [w, setW] = useState<number | `${number}%`>('100%')
   const [drawerWidth, setDrawerWidth] = useState(0)
+  // 页面被其他屏幕覆盖再返回时递增：强制重建抽屉内容原生视图
+  const [navKey, setNavKey] = useState(0)
   const changedRef = useRef({ width: 0, changed: false })
 
   const fixDrawerWidth = useCallback(() => {
@@ -30,16 +32,22 @@ const DrawerLayoutFixed = forwardRef<DrawerLayoutFixedType, Props>(({ visibleNav
   }, [])
 
   // 修复 DrawerLayoutAndroid 在导航到其他屏幕再返回后无法打开的问题
+  // 宽度抖动只触发重排，重建不了被压顶销毁的抽屉内容原生视图（RN 经典问题：
+  // 返回后点开抽屉只有 scrim 变暗、内容空白且界面锁死）——再用 key 重建抽屉内容。
   usePageVisible(visibleNavNames, useCallback((visible) => {
     if (!visible || !changedRef.current.width) return
+    setNavKey(k => k + 1)
     fixDrawerWidth()
   }, [fixDrawerWidth]))
 
+  const handleRenderNavigationView = useCallback(() => {
+    const view = renderNavigationView?.()
+    return isValidElement(view) ? cloneElement(view, { key: navKey }) : view
+  }, [renderNavigationView, navKey])
+
   useImperativeHandle(ref, () => ({
     openDrawer() {
-      // 修复：容器宽度抖动 hack（onLayout 里 width-1 → 100%）进行中时打开抽屉，
-      // 原生 scrim 会先出现但抽屉面板宽度未就绪，导致界面变暗且卡死。
-      // 这里等容器布局稳定后再打开（双 rAF 确保跨过一次布局重排）。
+      // 等容器布局稳定后再打开（双 rAF 跨过宽度抖动的重排间隙）。
       requestAnimationFrame(() => {
         requestAnimationFrame(() => { drawerLayoutRef.current?.openDrawer() })
       })
@@ -86,6 +94,7 @@ const DrawerLayoutFixed = forwardRef<DrawerLayoutFixedType, Props>(({ visibleNav
         ref={drawerLayoutRef}
         keyboardDismissMode="on-drag"
         drawerWidth={drawerWidth}
+        renderNavigationView={handleRenderNavigationView}
         {...props}
       >
         <View style={{ marginRight: w == '100%' ? 0 : -1, flex: 1 }}>
