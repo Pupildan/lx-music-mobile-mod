@@ -1,6 +1,19 @@
 import BackgroundTimer from 'react-native-background-timer'
 import RNFS from 'react-native-fs'
 import { btoa } from 'react-native-quick-base64'
+import { NativeModules } from 'react-native'
+
+// 原生流式管道模块（边读音源边 PUT WebDAV，内存恒定、零落盘）
+interface StreamPipeResult {
+  sourceStatus: number
+  webdavStatus: number
+  error?: string
+}
+const { StreamPipe } = NativeModules as {
+  StreamPipe: {
+    pipe: (sourceUrl: string, webdavUrl: string, authHeader: string | null) => Promise<StreamPipeResult>
+  }
+}
 
 /**
  * 极简 WebDAV 客户端（基于 XHR）
@@ -139,45 +152,21 @@ export const uploadFile = async(config: WebDAVConfig, localPath: string, remoteP
  * 上传完成即释放内存。单首峰值约等于文件大小（无损约几十 MB）。
  */
 export const pipeUrlToWebDAV = async(config: WebDAVConfig, sourceUrl: string, remotePath: string) => {
-  // 1. 从音源拉取二进制到内存（responseType=arraybuffer，不落盘）
-  let audioBuffer: ArrayBuffer
+  // 原生流式管道：边读音源边 PUT 到 WebDAV，8KB 缓冲、内存恒定、零落盘
+  const webdavUrl = joinUrl(config.url, remotePath)
+  const authHeader = getWebDAVAuthHeader(config)
   try {
-    audioBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
-      xhr.open('GET', sourceUrl, true)
-      xhr.responseType = 'arraybuffer'
-      let timeoutId: number | null = BackgroundTimer.setTimeout(() => {
-        timeoutId = null
-        xhr.abort()
-        reject(new Error('音源下载超时'))
-      }, UPLOAD_TIMEOUT)
-      xhr.onload = () => {
-        if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
-        if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
-          resolve(xhr.response as ArrayBuffer)
-        } else {
-          reject(new Error(`音源拉取失败(${xhr.status})`))
-        }
-      }
-      xhr.onerror = () => {
-        if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
-        reject(new Error('音源连接失败'))
-      }
-      xhr.onabort = () => {
-        if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
-        reject(new Error('音源已取消'))
-      }
-      xhr.send(null)
-    })
+    const res = await StreamPipe.pipe(sourceUrl, webdavUrl, authHeader)
+    if (res.sourceStatus < 200 || res.sourceStatus >= 300) {
+      throw new Error(`音源拉取失败(${res.sourceStatus})`)
+    }
+    if (res.webdavStatus < 200 || res.webdavStatus >= 300) {
+      throw new Error(`WebDAV 上传失败(${res.webdavStatus})`)
+    }
   } catch (err: any) {
     const msg: string | undefined = typeof err?.message === 'string' ? err.message : undefined
-    throw new Error(msg ?? '音源拉取失败')
+    throw new Error(msg ?? '流式上传失败')
   }
-
-  // 2. 直接 PUT 到 WebDAV
-  const res = await xhrRequest('PUT', joinUrl(config.url, remotePath), config, audioBuffer, UPLOAD_TIMEOUT)
-  if (res.status >= 200 && res.status < 300) return
-  throw new Error(`WebDAV 上传失败(${res.status})`)
 }
 
 /**
