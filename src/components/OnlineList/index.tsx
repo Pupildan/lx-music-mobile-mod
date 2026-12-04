@@ -7,9 +7,13 @@ import ListMusicMultiAdd, { type MusicMultiAddModalType as ListAddMultiType } fr
 import ListMusicAdd, { type MusicAddModalType as ListMusicAddType } from '@/components/MusicAddModal'
 import MultipleModeBar, { type MultipleModeBarType, type SelectMode } from './MultipleModeBar'
 import { clearMusicUrl, handleDislikeMusic, handlePlay, handlePlayLater, handleShare, handleShowMusicSourceDetail } from './listAction'
-import { createStyle } from '@/utils/tools'
+import { startWebDAVListDownload } from '@/core/music/batchDownload'
+import commonState from '@/store/common/state'
+import { pushDownloadScreen } from '@/navigation/navigation'
+import { toast, createStyle } from '@/utils/tools'
 
 export interface OnlineListProps {
+  componentId?: string
   onRefresh: ListProps['onRefresh']
   onLoadMore: ListProps['onLoadMore']
   onPlayList?: ListProps['onPlayList']
@@ -31,6 +35,7 @@ export default forwardRef<OnlineListType, OnlineListProps>(({
   ListHeaderComponent,
   checkHomePagerIdle = false,
   rowType,
+  componentId,
 }, ref) => {
   const listRef = useRef<ListType>(null)
   const multipleModeBarRef = useRef<MultipleModeBarType>(null)
@@ -60,6 +65,23 @@ export default forwardRef<OnlineListType, OnlineListProps>(({
   const hancelExitSelect = () => {
     multipleModeBarRef.current?.exitSelectMode()
     listRef.current?.setIsMultiSelectMode(false)
+  }
+
+  const handleDownloadSelected = () => {
+    const selectedList = listRef.current?.getSelectedList() ?? []
+    if (!selectedList.length) {
+      toast(global.i18n.t('list_select_download_empty'))
+      return
+    }
+    void startWebDAVListDownload(selectedList).catch((err: any) => {
+      let message = global.i18n.t('batch_download_failed')
+      if (typeof err?.message == 'string' && err.message) message = err.message
+      toast(message, 'long')
+    })
+    hancelExitSelect()
+    // 进度页从根组件 home 弹出（Search/排行榜等页面拿不到自身 componentId，统一用根）
+    const rootId = componentId ?? commonState.componentIds.home
+    if (rootId) pushDownloadScreen(rootId)
   }
 
   const showMenu = (musicInfo: LX.Music.MusicInfoOnline, index: number, position: Position) => {
@@ -99,6 +121,7 @@ export default forwardRef<OnlineListType, OnlineListProps>(({
           onSwitchMode={hancelSwitchSelectMode}
           onSelectAll={isAll => listRef.current?.selectAll(isAll)}
           onExitSelectMode={hancelExitSelect}
+          onDownload={handleDownloadSelected}
         />
       </View>
       <ListMusicAdd ref={listMusicAddRef} onAdded={() => { hancelExitSelect() }} />

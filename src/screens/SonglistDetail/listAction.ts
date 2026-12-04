@@ -58,7 +58,7 @@ export const handleCollect = async(id: string, source: Source, name: string) => 
   toast(global.i18n.t('collect_success'))
 }
 
-export const handleBatchDownload = async(id: string, source: Source, name: string, onShowProgress: () => void) => {
+export const handleBatchDownload = async(id: string, source: Source, name: string, onShowProgress: () => void, coverUrl?: string) => {
   if (!name) return
   toast(global.i18n.t('batch_download_toast_start', { name }))
   const list = await getListDetailAll(source, id).catch(() => [])
@@ -68,7 +68,7 @@ export const handleBatchDownload = async(id: string, source: Source, name: strin
     confirmButtonText: global.i18n.t('batch_download_start'),
   })
   if (!confirmed) return
-  void startBatchDownload(source, id, name).catch((err: any) => {
+  void startBatchDownload(source, id, name, coverUrl).catch((err: any) => {
     let message = global.i18n.t('batch_download_failed')
     if (typeof err?.message == 'string' && err.message) message = err.message
     toast(message, 'long')

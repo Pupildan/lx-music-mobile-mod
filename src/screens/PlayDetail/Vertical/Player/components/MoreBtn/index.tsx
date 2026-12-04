@@ -4,6 +4,7 @@ import PlayModeBtn from './PlayModeBtn'
 import MusicAddBtn from './MusicAddBtn'
 import DesktopLyricBtn from './DesktopLyricBtn'
 import CommentBtn from './CommentBtn'
+import DownloadBtn from './DownloadBtn'
 
 export default () => {
   return (
@@ -12,6 +13,7 @@ export default () => {
       <MusicAddBtn />
       <PlayModeBtn />
       <CommentBtn />
+      <DownloadBtn />
     </View>
   )
 }

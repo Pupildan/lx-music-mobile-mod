@@ -33,7 +33,27 @@
   └── ...
 ```
 
-### 2. WebDAV 上传（可选）
+### 2. 任意歌曲列表下载（新增）
+
+**核心**：`src/core/music/batchDownload.ts` 的 `startWebDAVListDownload(musicList)`——任意一组在线歌曲直传 WebDAV **固定文件夹 `JJ严选/`**（原生流式、零落盘、不建子文件夹），三件套（封面/音频/歌词）。本地歌曲会被自动过滤跳过。
+
+**入口 A：多选下载**（`src/components/OnlineList/`，被歌单/搜索/排行榜列表共用）
+- 多选操作栏 `MultipleModeBar` 新增「下载」按钮（`onDownload`）
+- `OnlineList/index.tsx` 的 `handleDownloadSelected`：取选中列表（`getSelectedList`）→ `startWebDAVListDownload` → 弹出「下载中」进度页（从根组件 `home` push）
+- i18n：`list_select_download` / `list_select_download_empty`
+
+**入口 B：播放面板下载按钮**（听到哪首直接下）
+- `src/screens/PlayDetail/Vertical/Player/components/MoreBtn/DownloadBtn.tsx`：取当前播放歌曲 → `startWebDAVListDownload([当前歌])`
+- 竖屏 `Vertical/.../MoreBtn/index.tsx` 与横屏 `Horizontal/MoreBtn/index.tsx` 都已挂载
+- 图标用 `download-2`（IcoMoon 字体里只有这个名字，无 `download`）
+- 本地歌曲播放时点下载 → toast 提示「本地歌曲无需下载」（`list_select_download_local_tip`）
+
+### 3. 整歌单下载歌单封面（新增）
+
+`startBatchDownload` 新增 `coverUrl` 参数，WebDAV 模式下把歌单封面（`info.img`）下载并直传到 `<歌单名>/cover.jpg`。
+调用链：`ActionBar`（`info.img`）→ `listAction.handleBatchDownload(coverUrl)` → `startBatchDownload(coverUrl)`。
+
+### 4. WebDAV 上传（可选）
 
 **配置入口**：设置 → 同步 → WebDAV（`src/screens/Home/Views/Setting/settings/Sync/WebDAV.tsx`）
 - 开关 + 地址 + 用户名 + 密码 + 测试连接按钮
@@ -113,27 +133,18 @@ ENOENT: no such file or directory, open 'http://192.168.x.x:5005/歌单名/.webd
 
 **修复**：抛弃 `RNFS.uploadFiles`，改用 `RNFS.readFile(path, 'base64')` 读文件 + XHR raw body PUT。
 
-### 坑 4：WebDAV 上传 405（**当前未解决**）🔴
+### 坑 4：WebDAV 文件名乱码 + 根目录只读（已解决）✅
 
-**现象**：修完 ENOENT 后，探针上传返回 **405 Method Not Allowed**。请求已打到服务器（不再是本地 ENOENT），但服务器拒绝了 PUT。
+**乱码根因**：`joinUrl` 对每段路径做了 `encodeURIComponent`，而飞牛(fnOS) WebDAV 把 URL 里的百分号编码串**当字面文件名**存储 → 文件名变成 `%E4%B8%8D...`。
+**解决**：`joinUrl` 改为发送**原始 UTF-8、不再编码**，新上传文件名即为正常中文。旧乱码文件需手动重命名（MOVE 是原子操作，失败不丢数据）。
 
-**已排除**：
-- 不是本地文件问题（ENOENT 已修）
-- `binaryStreamOnly` raw body 方向正确
-- 探针文件路径是 `<歌单名>/.webdav_probe_<ts>.tmp`（文件而非目录），`mkcolDeep` 已先建好歌单目录
+**根目录只读**：飞牛 WebDAV 的 `/` 根目录**只读**（PUT/MKCOL→405），必须写到 `/music/` 下的可写目录。这是早期 405 报错的真正原因（当时误判为服务器对 PUT 限流）。
 
-**待排查方向**：
-1. **服务器类型**：端口 5005（疑似群晖 DSM / Alist / 某网盘 WebDAV 网关）。部分网关对 PUT 有限制或需特定 Content-Type
-2. **URL 编码**：歌单名是中文，`joinUrl` 会对每段 `encodeURIComponent`。个别服务器对百分号编码路径的 PUT 处理异常 → 试试纯英文歌单名/目录
-3. **Content-Type**：当前固定发 `application/octet-stream`，个别服务器挑剔（如要求 `audio/mpeg`）
-4. **PUT 是否被禁**：用 curl 直接对同一 URL 发 PUT 复现，确认是服务端策略还是客户端请求构造问题
-5. **先建目录后 PUT**：确认 `mkcolDeep` 真的成功（405 也可能是 MKCOL 静默失败后 PUT 到不存在目录）
+**MOVE 重命名限制**：飞牛禁止在歌曲所在目录内 MOVE（自建干净目录 `/_rt2` 内 MOVE 成功，歌单目录内全 403）。 Destination 需**单层编码**（raw UTF-8 中文→412，带空格→403）。
 
-**调试建议**：用同一 WebDAV 账号在 PC 上用 curl 复现：
-```bash
-curl -v -u user:pass -T 本地文件 "http://192.168.x.x:5005/歌单名/test.mp3"
-```
-看返回码，定位是服务器策略还是客户端问题。
+**原生流式直传（零落盘）**：WebDAV 模式下音频用原生 `StreamPipe` 模块（`HttpURLConnection` 8KB 分块）从音源直接管道进 WebDAV PUT，封面/歌词内存直传，**全程不写本地文件**，彻底解决 JS 内存直传 OOM 闪退。
+
+**凭据红线**：WebDAV 账号密码只在本机 curl/客户端配置里用，**严禁写进 HANDOFF.md、严禁提交进 git**。
 
 ### 坑 5：错误文案 `{num}` 占位符未填
 

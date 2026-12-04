@@ -226,7 +226,7 @@ const resolveLyricText = async(musicInfo: LX.Music.MusicInfoOnline, fallbackMusi
 /**
  * 批量下载整个歌单
  */
-export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string) => {
+export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string, coverUrl?: string) => {
   if (batchDownloadState.isRunning) {
     throw new Error('批量下载任务正在进行中')
   }
@@ -325,6 +325,20 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
     }
     // 探针成功，清理远程探针文件
     try { await deleteResource(webdavConfig, probeRemotePath) } catch {}
+
+    // 歌单封面：下载并直传到 <歌单名>/cover.jpg
+    if (coverUrl && !isCancelled) {
+      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
+      try {
+        const coverRes = await fetch(coverUrl)
+        if (coverRes.ok) {
+          const coverBuf = await coverRes.arrayBuffer()
+          await putBufferToWebDAV(webdavConfig, coverBuf, joinWebDAVPath(playlistDirName, 'cover.jpg'), 'image/jpeg')
+        }
+      } catch (err: any) {
+        console.log('playlist cover download failed:', err?.message)
+      }
+    }
   }
 
   let webdavErrorCount = 0
@@ -443,5 +457,147 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
     currentStep: '',
     status: 'done',
     errorMessage: webdavErrorCount ? `WebDAV 上传失败 ${webdavErrorCount} 首` : '',
+  })
+}
+
+// WebDAV 直传模式的固定目标文件夹（非整歌单下载统一存这里，不建子文件夹）
+const WEBDAV_LIST_DIR = 'JJ严选'
+
+/**
+ * 将任意歌曲列表直传 WebDAV 固定文件夹（原生流式、零落盘、不建子文件夹）
+ * 用于：多选下载（全选/部分）、搜索结果下载等非整歌单场景
+ */
+export const startWebDAVListDownload = async(musicList: LX.Music.MusicInfo[]) => {
+  if (batchDownloadState.isRunning) {
+    throw new Error('批量下载任务正在进行中')
+  }
+  // 本地歌曲不支持下载，只处理在线歌曲
+  const onlineList = musicList.filter(info => info.source !== 'local')
+  if (!onlineList.length) {
+    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '没有可下载的歌曲' })
+    return
+  }
+  isCancelled = false
+
+  const webdavEnable = settingState.setting['download.webdav.enable']
+  const webdavConfig: WebDAVConfig = {
+    url: settingState.setting['download.webdav.url'],
+    username: settingState.setting['download.webdav.username'],
+    password: settingState.setting['download.webdav.password'],
+  }
+  const isWebDAVReady = webdavEnable && !!webdavConfig.url
+  if (!isWebDAVReady) {
+    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '请先在设置中启用 WebDAV' })
+    return
+  }
+
+  updateBatchDownloadState({
+    isRunning: true,
+    isCancelled: false,
+    playlistName: WEBDAV_LIST_DIR,
+    currentIndex: 0,
+    total: onlineList.length,
+    successCount: 0,
+    failCount: 0,
+    currentSong: '',
+    currentQuality: '',
+    currentStep: '',
+    lastWebDAVError: '',
+    status: 'loading',
+    errorMessage: '',
+  })
+
+  // 建固定目录（已存在时忽略）
+  try {
+    await mkcolDeep(webdavConfig, WEBDAV_LIST_DIR)
+  } catch (err: any) {
+    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: err?.message ?? '创建目录失败' })
+    return
+  }
+
+  // 探针上传验证写入可用
+  updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_probe') })
+  const probeRemotePath = joinWebDAVPath(WEBDAV_LIST_DIR, `.webdav_probe_${Date.now()}.tmp`)
+  try {
+    await putTextToWebDAV(webdavConfig, 'webdav probe', probeRemotePath)
+  } catch (err: any) {
+    const message = typeof err?.message == 'string' && err.message ? err.message : 'WebDAV 上传失败'
+    updateBatchDownloadState({
+      isRunning: false,
+      status: 'error',
+      lastWebDAVError: message,
+      errorMessage: `${global.i18n.t('batch_download_probe_failed')}：${message}`,
+    })
+    return
+  }
+  try { await deleteResource(webdavConfig, probeRemotePath) } catch {}
+
+  let successCount = 0
+  let failCount = 0
+  const usedNames = new Set<string>()
+
+  for (let index = 0; index < onlineList.length; index++) {
+    if (isCancelled) break
+    const musicInfo = onlineList[index]
+    const baseName = buildUniqueName(sanitizeName(`${musicInfo.name} - ${musicInfo.singer}`), usedNames)
+    updateBatchDownloadState({
+      currentIndex: index + 1,
+      currentSong: `${musicInfo.name} - ${musicInfo.singer}`,
+      currentQuality: '',
+      currentStep: '',
+    })
+
+    try {
+      // 1. 解析音频地址（自动匹配音源 + 音质逐级递减）
+      const { url, quality, musicInfo: targetMusicInfo } = await resolveMusicUrl(musicInfo, () => {
+        updateBatchDownloadState({ currentSong: `${musicInfo.name} - ${musicInfo.singer}（切换音源中）` })
+      })
+      updateBatchDownloadState({ currentQuality: quality })
+      const lyricMusicInfo = targetMusicInfo.id == musicInfo.id ? musicInfo : targetMusicInfo
+      const ext = QUALITY_EXT[quality] ?? '.mp3'
+      const remoteBase = joinWebDAVPath(WEBDAV_LIST_DIR, baseName)
+
+      // 2. 封面：内存直传
+      let picUrl = ''
+      try { picUrl = await resolvePicUrl(lyricMusicInfo, () => {}) } catch {}
+      if (picUrl && !isCancelled) {
+        updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
+        try {
+          const picRes = await fetch(picUrl)
+          if (picRes.ok) {
+            const buf = await picRes.arrayBuffer()
+            await putBufferToWebDAV(webdavConfig, buf, `${remoteBase}.jpg`, 'image/jpeg')
+          }
+        } catch {}
+      }
+      if (isCancelled) break
+
+      // 3. 音频：原生流式直传
+      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
+      await pipeUrlToWebDAV(webdavConfig, url, `${remoteBase}${ext}`)
+
+      // 4. 歌词：内存文本直传
+      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_lyric') })
+      let lyricText = ''
+      try { lyricText = await resolveLyricText(musicInfo, lyricMusicInfo) } catch {}
+      if (lyricText) {
+        try { await putTextToWebDAV(webdavConfig, lyricText, `${remoteBase}.lrc`) } catch {}
+      }
+
+      successCount++
+      updateBatchDownloadState({ successCount, currentStep: '' })
+    } catch (err: any) {
+      if (err?.message == 'cancelled') break
+      console.log('webdav list download item failed:', musicInfo.name, err?.message)
+      failCount++
+      updateBatchDownloadState({ failCount, currentStep: '' })
+    }
+  }
+
+  updateBatchDownloadState({
+    isRunning: false,
+    isCancelled,
+    currentStep: '',
+    status: 'done',
   })
 }

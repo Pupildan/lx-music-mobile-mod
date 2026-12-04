@@ -41,6 +41,7 @@ export default memo(() => {
       info.source,
       songlistState.listDetailInfo.info.name || info.name,
       () => batchDownloadModalRef.current?.setVisible(true),
+      info.img,
     )
   }
 
