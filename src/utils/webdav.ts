@@ -38,13 +38,13 @@ export const getWebDAVAuthHeader = (config: WebDAVConfig) => {
   return `Basic ${btoa(`${config.username}:${config.password}`)}`
 }
 
-// URL 各段编码
-const encodeSeg = (seg: string) => encodeURIComponent(seg)
-
+// 路径不做 URL 编码：飞牛等 WebDAV 支持原始 UTF-8 路径，
+// 编码后会被部分服务器当成字面文件名存储（表现为文件名乱码 %E4%B8%8D...）。
+// 非法字符已由 sanitizeName 过滤（\ / : * ? " < > |）。
 export const joinUrl = (base: string, path: string) => {
   const b = cleanWebDAVUrl(base)
   if (!path) return b
-  return `${b}/${path.split('/').map(encodeSeg).join('/')}`
+  return `${b}/${path}`
 }
 
 export const joinWebDAVPath = (base: string, path: string) => joinUrl(base, path)
