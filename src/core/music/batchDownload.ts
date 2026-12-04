@@ -8,7 +8,7 @@ import {
 } from '@/core/music/utils'
 import { downloadFile } from '@/utils/fs'
 import { requestStoragePermission } from '@/utils/tools'
-import { mkcolDeep, uploadFile, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
+import { mkcolDeep, pipeUrlToWebDAV, putBufferToWebDAV, putTextToWebDAV, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
 import settingState from '@/store/setting/state'
 import RNFS from 'react-native-fs'
 import batchDownloadState, { updateBatchDownloadState } from '@/store/batchDownload/state'
@@ -240,30 +240,32 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
   }
   const isWebDAVReady = webdavEnable && !!webdavConfig.url
 
-  // 申请存储权限，失败直接报错返回
-  const granted = await requestStoragePermission()
-  if (!granted) {
-    updateBatchDownloadState({
-      isRunning: false,
-      isCancelled: false,
-      status: 'error',
-      errorMessage: global.i18n.t('batch_download_permission_denied'),
-    })
-    return
-  }
-
   const playlistDirName = sanitizeName(listName || `${source}_${listId}`)
   const localPlaylistDir = `${getBaseDir()}/${playlistDirName}`
-  try {
-    await ensureDir(localPlaylistDir)
-  } catch (err: any) {
-    updateBatchDownloadState({
-      isRunning: false,
-      isCancelled: false,
-      status: 'error',
-      errorMessage: `创建下载目录失败：${err?.message ?? err}`,
-    })
-    return
+
+  // WebDAV 直传模式零落盘：不建本地目录、不申请存储权限
+  if (!isWebDAVReady) {
+    const granted = await requestStoragePermission()
+    if (!granted) {
+      updateBatchDownloadState({
+        isRunning: false,
+        isCancelled: false,
+        status: 'error',
+        errorMessage: global.i18n.t('batch_download_permission_denied'),
+      })
+      return
+    }
+    try {
+      await ensureDir(localPlaylistDir)
+    } catch (err: any) {
+      updateBatchDownloadState({
+        isRunning: false,
+        isCancelled: false,
+        status: 'error',
+        errorMessage: `创建下载目录失败：${err?.message ?? err}`,
+      })
+      return
+    }
   }
 
   updateBatchDownloadState({
@@ -305,13 +307,11 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
       return
     }
 
-    // 探针上传：先用一个小文件验证 WebDAV 写入是否可用，失败立即终止，避免整单白跑
+    // 探针上传：用一个内存小文本验证 WebDAV 写入是否可用，失败立即终止，避免整单白跑（不落盘）
     updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_probe') })
-    const probeLocalPath = `${localPlaylistDir}/.webdav_probe_${Date.now()}.tmp`
-    const probeRemotePath = joinWebDAVPath(playlistDirName, probeLocalPath.split('/').pop()!)
+    const probeRemotePath = joinWebDAVPath(playlistDirName, `.webdav_probe_${Date.now()}.tmp`)
     try {
-      await RNFS.writeFile(probeLocalPath, 'webdav probe', 'utf8')
-      await uploadFile(webdavConfig, probeLocalPath, probeRemotePath)
+      await putTextToWebDAV(webdavConfig, 'webdav probe', probeRemotePath)
     } catch (err: any) {
       let message = 'WebDAV 上传失败'
       if (typeof err?.message == 'string' && err.message) message = err.message
@@ -319,14 +319,12 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
         isRunning: false,
         status: 'error',
         lastWebDAVError: message,
-        errorMessage: `${global.i18n.t('batch_download_webdav_error')}：${message}`,
+        errorMessage: `${global.i18n.t('batch_download_probe_failed')}：${message}`,
       })
-      try { await RNFS.unlink(probeLocalPath) } catch {}
       return
     }
-    // 探针成功，清理远程与本地临时文件
+    // 探针成功，清理远程探针文件
     try { await deleteResource(webdavConfig, probeRemotePath) } catch {}
-    try { await RNFS.unlink(probeLocalPath) } catch {}
   }
 
   let webdavErrorCount = 0
@@ -352,11 +350,55 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
 
       const lyricMusicInfo = targetMusicInfo.id == musicInfo.id ? musicInfo : targetMusicInfo
 
-      // 2. 下载封面（与音频同层）
+      // 2. 解析封面地址
       let picUrl = ''
       try {
         picUrl = await resolvePicUrl(lyricMusicInfo, () => {})
       } catch {}
+
+      const ext = QUALITY_EXT[quality] ?? '.mp3'
+
+      // ===== WebDAV 模式：全部内存直传，零落盘 =====
+      if (isWebDAVReady) {
+        const remoteBase = joinWebDAVPath(playlistDirName, baseName)
+        // 封面：拉到内存直传
+        if (picUrl && !isCancelled) {
+          updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
+          try {
+            const picRes = await fetch(picUrl)
+            if (picRes.ok) {
+              const buf = await picRes.arrayBuffer()
+              await putBufferToWebDAV(webdavConfig, buf, `${remoteBase}.jpg`, 'image/jpeg')
+            }
+          } catch {}
+        }
+        if (isCancelled) break
+
+        // 音频：从音源直接管道进 WebDAV（不写本地文件）
+        updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
+        try {
+          await pipeUrlToWebDAV(webdavConfig, url, `${remoteBase}${ext}`)
+        } catch (err: any) {
+          const msg: string | undefined = typeof err?.message === 'string' ? err.message : undefined
+          throw new Error(msg ?? '音频上传失败')
+        }
+
+        // 歌词：内存文本直传
+        updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_lyric') })
+        let lyricText = ''
+        try {
+          lyricText = await resolveLyricText(musicInfo, lyricMusicInfo)
+        } catch {}
+        if (lyricText) {
+          try { await putTextToWebDAV(webdavConfig, lyricText, `${remoteBase}.lrc`) } catch {}
+        }
+
+        updateBatchDownloadState({ successCount: batchDownloadState.successCount + 1, currentStep: '' })
+        continue
+      }
+
+      // ===== 本地模式：下载到本地 =====
+      // 3. 下载封面（与音频同层）
       if (picUrl && !isCancelled) {
         try {
           updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
@@ -368,14 +410,13 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
 
       if (isCancelled) break
 
-      // 3. 下载音频
+      // 4. 下载音频
       updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
-      const ext = QUALITY_EXT[quality] ?? '.mp3'
       const audioPath = `${localPlaylistDir}/${baseName}${ext}`
       const audioResult = await downloadFile(url, audioPath, { connectionTimeout: 15000, readTimeout: 60000 }).promise
       if (audioResult.statusCode >= 400) throw new Error(`音频下载失败(${audioResult.statusCode})`)
 
-      // 4. 获取并写入歌词（.lrc，与音频同层）
+      // 5. 获取并写入歌词（.lrc，与音频同层）
       updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_lyric') })
       let lyricText = ''
       try {
@@ -385,33 +426,6 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
         try {
           await RNFS.writeFile(`${localPlaylistDir}/${baseName}.lrc`, lyricText, 'utf8')
         } catch {}
-      }
-
-      // 5. 上传 WebDAV（音频 + 封面 + 歌词，同样只有一层歌单目录）
-      if (isWebDAVReady) {
-        try {
-          const remoteBase = joinWebDAVPath(playlistDirName, baseName)
-          await uploadFile(webdavConfig, audioPath, `${remoteBase}${ext}`)
-          const coverPath = `${localPlaylistDir}/${baseName}.jpg`
-          if (await RNFS.exists(coverPath)) {
-            await uploadFile(webdavConfig, coverPath, `${remoteBase}.jpg`)
-          }
-          const lrcPath = `${localPlaylistDir}/${baseName}.lrc`
-          if (await RNFS.exists(lrcPath)) {
-            await uploadFile(webdavConfig, lrcPath, `${remoteBase}.lrc`)
-          }
-        } catch (err: any) {
-          webdavErrorCount++
-          // 记录首个上传错误详情（含 HTTP 状态码），透出到进度页便于定位
-          if (!batchDownloadState.lastWebDAVError) {
-            let message = 'WebDAV 上传失败'
-            if (typeof err?.message == 'string' && err.message) message = err.message
-            updateBatchDownloadState({
-              lastWebDAVError: `${musicInfo.name}：${message}`,
-            })
-          }
-          console.log('webdav upload failed:', musicInfo.name, err?.message)
-        }
       }
 
       updateBatchDownloadState({ successCount: batchDownloadState.successCount + 1, currentStep: '' })

@@ -16,6 +16,7 @@
   "batch_download_step_cover": "Downloading cover...",
   "batch_download_step_lyric": "Downloading lyrics...",
   "batch_download_step_probe": "Testing WebDAV write...",
+  "batch_download_probe_failed": "WebDAV write test failed",
   "batch_download_stop": "Stop",
   "batch_download_tip": "Creates a folder named after the playlist; songs, covers and lyrics are saved in the same folder",
   "batch_download_toast_start": "Start downloading playlist: {name}",

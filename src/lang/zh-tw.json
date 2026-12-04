@@ -16,6 +16,7 @@
   "batch_download_step_cover": "下載封面...",
   "batch_download_step_lyric": "下載歌詞...",
   "batch_download_step_probe": "測試 WebDAV 寫入...",
+  "batch_download_probe_failed": "WebDAV 寫入測試失敗",
   "batch_download_stop": "停止",
   "batch_download_tip": "按歌單名建資料夾，歌曲、封面、歌詞儲存在同一層目錄",
   "batch_download_toast_start": "開始下載歌單：{name}",
