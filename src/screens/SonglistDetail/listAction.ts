@@ -68,7 +68,11 @@ export const handleBatchDownload = async(id: string, source: Source, name: strin
     confirmButtonText: global.i18n.t('batch_download_start'),
   })
   if (!confirmed) return
-  void startBatchDownload(source, id, name, coverUrl).catch((err: any) => {
+  void startBatchDownload(source, id, name, coverUrl).then((result) => {
+    if (result == 'queued') {
+      toast(global.i18n.t('batch_download_queued'), 'long')
+    }
+  }).catch((err: any) => {
     let message = global.i18n.t('batch_download_failed')
     if (typeof err?.message == 'string' && err.message) message = err.message
     toast(message, 'long')

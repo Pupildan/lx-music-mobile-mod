@@ -88,6 +88,21 @@ export default memo(({ componentId }: {
         </View>
 
         {
+          info.queue.length
+            ? <>
+              <Text style={styles.label} size={12} color={theme['c-font-label']}>{t('download_screen_queue')}</Text>
+              {
+                info.queue.map((item, index) => (
+                  <Text key={item.id} numberOfLines={1} size={13} style={styles.queueItem} color={theme['c-font-label']}>
+                    {index + 1}. {item.name}
+                  </Text>
+                ))
+              }
+            </>
+            : null
+        }
+
+        {
           info.errorMessage
             ? <Text style={styles.error} size={12} color={theme['c-button-background-active']}>{info.errorMessage}</Text>
             : null
@@ -155,6 +170,9 @@ const styles = createStyle({
     flexDirection: 'row',
     marginTop: 14,
     gap: 18,
+  },
+  queueItem: {
+    marginTop: 4,
   },
   error: {
     marginTop: 10,

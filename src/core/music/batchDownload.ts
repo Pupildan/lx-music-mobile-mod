@@ -223,14 +223,76 @@ const resolveLyricText = async(musicInfo: LX.Music.MusicInfoOnline, fallbackMusi
   return ''
 }
 
+interface BatchDownloadTask {
+  id: string
+  source: LX.OnlineSource
+  listId: string
+  listName: string
+  coverUrl?: string
+}
+
+// 下载队列（模块级内存，按入队顺序依次执行）
+const taskQueue: BatchDownloadTask[] = []
+// 当前正在执行的任务 id（用于重复入队判断）
+let currentTaskId: string | null = null
+
+export type BatchDownloadStartResult = 'started' | 'queued'
+
+const queueToState = () => taskQueue.map(t => ({ id: t.id, name: t.listName }))
+
 /**
- * 批量下载整个歌单
+ * 下载整个歌单：空闲立即开始；正在下载则加入队列，当前任务完成后自动开始下一个
  */
-export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string, coverUrl?: string) => {
+export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string, coverUrl?: string): Promise<BatchDownloadStartResult> => {
+  const task: BatchDownloadTask = { id: `${source}__${listId}`, source, listId, listName, coverUrl }
   if (batchDownloadState.isRunning) {
-    throw new Error('批量下载任务正在进行中')
+    if (batchDownloadState.queue.some(item => item.id == task.id) || currentTaskId == task.id) {
+      throw new Error(global.i18n.t('batch_download_queue_duplicate'))
+    }
+    taskQueue.push(task)
+    updateBatchDownloadState({ queue: queueToState() })
+    return 'queued'
   }
+  taskQueue.push(task)
+  updateBatchDownloadState({ queue: queueToState() })
+  void runBatchDownloadQueue()
+  return 'started'
+}
+
+/**
+ * 队列调度：依次执行排队中的歌单下载任务
+ */
+const runBatchDownloadQueue = async() => {
+  if (batchDownloadState.isRunning) return
   isCancelled = false
+  updateBatchDownloadState({ isRunning: true, isCancelled: false, status: 'loading', errorMessage: '' })
+  while (taskQueue.length) {
+    if (isCancelled) break
+    const task = taskQueue.shift()
+    if (!task) break
+    currentTaskId = task.id
+    updateBatchDownloadState({ queue: queueToState() })
+    await runPlaylistDownloadTask(task)
+    currentTaskId = null
+  }
+  const cancelled = isCancelled
+  isCancelled = false
+  taskQueue.length = 0
+  currentTaskId = null
+  updateBatchDownloadState({
+    isRunning: false,
+    isCancelled: cancelled,
+    queue: [],
+    currentStep: '',
+    status: 'done',
+  })
+}
+
+/**
+ * 执行单个歌单下载任务（由队列调度，不再自行管理 isRunning）
+ */
+const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
+  const { source, listId, listName, coverUrl } = task
 
   const webdavEnable = settingState.setting['download.webdav.enable']
   const webdavConfig: WebDAVConfig = {
@@ -247,30 +309,29 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
   if (!isWebDAVReady) {
     const granted = await requestStoragePermission()
     if (!granted) {
+      // 无存储权限对后续本地任务同样致命：清空队列
+      taskQueue.length = 0
       updateBatchDownloadState({
-        isRunning: false,
-        isCancelled: false,
         status: 'error',
         errorMessage: global.i18n.t('batch_download_permission_denied'),
+        queue: [],
       })
       return
     }
     try {
       await ensureDir(localPlaylistDir)
     } catch (err: any) {
+      taskQueue.length = 0
       updateBatchDownloadState({
-        isRunning: false,
-        isCancelled: false,
         status: 'error',
         errorMessage: `创建下载目录失败：${err?.message ?? err}`,
+        queue: [],
       })
       return
     }
   }
 
   updateBatchDownloadState({
-    isRunning: true,
-    isCancelled: false,
     playlistName: playlistDirName,
     currentIndex: 0,
     total: 0,
@@ -287,13 +348,13 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
   let list: LX.Music.MusicInfoOnline[] = []
   try {
     list = await getListDetailAll(source, listId, true)
-  } catch (err) {
-    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '获取歌单详情失败' })
-    throw err
+  } catch {
+    updateBatchDownloadState({ status: 'error', errorMessage: '获取歌单详情失败' })
+    return
   }
 
   if (!list.length) {
-    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '歌单内没有歌曲' })
+    updateBatchDownloadState({ status: 'error', errorMessage: '歌单内没有歌曲' })
     return
   }
 
@@ -303,7 +364,7 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
     try {
       await mkcolDeep(webdavConfig, playlistDirName)
     } catch (err: any) {
-      updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: err.message })
+      updateBatchDownloadState({ status: 'error', errorMessage: err.message })
       return
     }
 
@@ -316,7 +377,6 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
       let message = 'WebDAV 上传失败'
       if (typeof err?.message == 'string' && err.message) message = err.message
       updateBatchDownloadState({
-        isRunning: false,
         status: 'error',
         lastWebDAVError: message,
         errorMessage: `${global.i18n.t('batch_download_probe_failed')}：${message}`,
@@ -341,7 +401,6 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
     }
   }
 
-  let webdavErrorCount = 0
   const usedNames = new Set<string>()
 
   for (let index = 0; index < list.length; index++) {
@@ -450,13 +509,9 @@ export const startBatchDownload = async(source: LX.OnlineSource, listId: string,
     }
   }
 
-  const cancelled = isCancelled
   updateBatchDownloadState({
-    isRunning: false,
-    isCancelled: cancelled,
     currentStep: '',
     status: 'done',
-    errorMessage: webdavErrorCount ? `WebDAV 上传失败 ${webdavErrorCount} 首` : '',
   })
 }
 
