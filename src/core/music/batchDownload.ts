@@ -1,0 +1,433 @@
+import { getListDetailAll } from '@/core/songlist'
+import {
+  handleGetOnlineMusicUrl,
+  handleGetOnlinePicUrl,
+  handleGetOnlineLyricInfo,
+  getOtherSource,
+  getOnlineOtherSourcePicUrl,
+} from '@/core/music/utils'
+import { downloadFile } from '@/utils/fs'
+import { requestStoragePermission } from '@/utils/tools'
+import { mkcolDeep, uploadFile, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
+import settingState from '@/store/setting/state'
+import RNFS from 'react-native-fs'
+import batchDownloadState, { updateBatchDownloadState } from '@/store/batchDownload/state'
+
+
+// 音质优先级：从高到低逐级递减
+const QUALITY_ORDER: LX.Quality[] = ['flac24bit', 'flac', '320k', '192k', '128k']
+
+const QUALITY_EXT: Partial<Record<LX.Quality, string>> = {
+  flac24bit: '.flac',
+  flac: '.flac',
+  wav: '.wav',
+  ape: '.ape',
+  '320k': '.mp3',
+  '192k': '.mp3',
+  '128k': '.mp3',
+}
+
+let isCancelled = false
+
+export const cancelBatchDownload = () => {
+  isCancelled = true
+}
+
+/**
+ * 清理文件名中的非法字符
+ */
+const sanitizeName = (name: string) => {
+  return name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'unknown'
+}
+
+/**
+ * 获取下载根目录（Android 公共下载目录）
+ */
+const getBaseDir = () => {
+  return RNFS.DownloadDirectoryPath || `${RNFS.ExternalDirectoryPath}/Download`
+}
+
+/**
+ * 创建目录（已存在时忽略），走 react-native-fs 以支持普通绝对路径
+ */
+const ensureDir = async(path: string) => {
+  try {
+    if (await RNFS.exists(path)) return
+  } catch {}
+  await RNFS.mkdir(path)
+}
+
+/**
+ * 生成不重复的基础文件名，冲突时追加 (2)、(3)…
+ */
+const buildUniqueName = (baseName: string, usedNames: Set<string>) => {
+  if (!usedNames.has(baseName)) {
+    usedNames.add(baseName)
+    return baseName
+  }
+  let index = 2
+  let candidate = `${baseName}(${index})`
+  while (usedNames.has(candidate)) {
+    index++
+    candidate = `${baseName}(${index})`
+  }
+  usedNames.add(candidate)
+  return candidate
+}
+
+/**
+ * 解析 LRC 时间轴行，返回 [标准化时间戳, 文本] 映射
+ */
+const parseLrcTimeLines = (lrc: string) => {
+  const map = new Map<string, string>()
+  for (const line of lrc.split(/\r?\n/)) {
+    const match = line.match(/^\s*\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\](.*)$/)
+    if (!match) continue
+    const text = match[4].trim()
+    if (!text) continue
+    const key = toTimeKey(match[1], match[2], match[3])
+    map.set(key, text)
+  }
+  return map
+}
+
+const toTimeKey = (min: string, sec: string, frac?: string) => {
+  const total = parseInt(min, 10) * 60 + parseInt(sec, 10) +
+    (frac ? parseInt(frac.padEnd(3, '0'), 10) / 1000 : 0)
+  return total.toFixed(2)
+}
+
+/**
+ * 组装 .lrc 内容：优先原文歌词，若存在翻译则按时间轴合并到对应行
+ */
+const buildLrcContent = (lyricInfo: LX.Music.LyricInfo | LX.Player.LyricInfo) => {
+  const lyric = lyricInfo.lyric ?? ''
+  if (!lyric) return ''
+  const tlyric = lyricInfo.tlyric ?? ''
+  if (!tlyric) return lyric
+  const transMap = parseLrcTimeLines(tlyric)
+  if (!transMap.size) return lyric
+  return lyric.split(/\r?\n/).map(line => {
+    const match = line.match(/^(\s*\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\])(.*)$/)
+    if (!match) return line
+    const prefix = match[1]
+    const text = match[5].trim()
+    if (!text) return line
+    const trans = transMap.get(toTimeKey(match[2], match[3], match[4]))
+    return trans ? `${prefix}${text} (${trans})` : line
+  }).join('\n')
+}
+
+/**
+ * 按「最高优先」顺序获取可用音质列表
+ */
+const buildQualityList = (musicInfo: LX.Music.MusicInfoOnline): LX.Quality[] => {
+  const preferred = settingState.setting['download.batchQuality']
+  const preferredIndex = QUALITY_ORDER.indexOf(preferred)
+  const start = preferredIndex >= 0 ? preferredIndex : 0
+  const ordered = QUALITY_ORDER.slice(start)
+  // 首选音质不在预设列表中时（如 ape/wav），插入到最前面
+  if (preferredIndex < 0) ordered.unshift(preferred)
+  return ordered
+}
+
+/**
+ * 在指定源上按音质优先级尝试获取下载地址
+ */
+const getUrlByQualityFallback = async(musicInfo: LX.Music.MusicInfoOnline, onToggleSource: () => void) => {
+  const qualityList = buildQualityList(musicInfo)
+  let lastError: any = null
+  for (const quality of qualityList) {
+    if (isCancelled) throw new Error('cancelled')
+    if (!musicInfo.meta._qualitys?.[quality]) continue
+    try {
+      return await handleGetOnlineMusicUrl({
+        musicInfo,
+        quality,
+        isRefresh: true,
+        allowToggleSource: false,
+        onToggleSource,
+      })
+    } catch (err) {
+      lastError = err
+    }
+  }
+  throw lastError ?? new Error('no available quality')
+}
+
+/**
+ * 跨源匹配：先在原源尝试，失败后查找其他音源并逐级降质
+ */
+const resolveMusicUrl = async(musicInfo: LX.Music.MusicInfoOnline, onToggleSource: () => void) => {
+  try {
+    return await getUrlByQualityFallback(musicInfo, onToggleSource)
+  } catch (err) {
+    if (isCancelled) throw err
+    const otherSources = await getOtherSource(musicInfo, true)
+    if (!otherSources.length) throw err
+    // 依次尝试其他音源，每个音源内部仍按音质从高到低
+    const candidates = otherSources.filter(s => s.meta._qualitys && Object.keys(s.meta._qualitys).length)
+    for (const candidate of candidates) {
+      if (isCancelled) throw new Error('cancelled')
+      try {
+        return await getUrlByQualityFallback(candidate, onToggleSource)
+      } catch {}
+    }
+    throw err
+  }
+}
+
+/**
+ * 获取歌曲封面地址
+ */
+const resolvePicUrl = async(musicInfo: LX.Music.MusicInfoOnline, onToggleSource: () => void) => {
+  if (musicInfo.meta.picUrl) return musicInfo.meta.picUrl
+  try {
+    const result = await handleGetOnlinePicUrl({
+      musicInfo,
+      isRefresh: false,
+      allowToggleSource: false,
+      onToggleSource,
+    })
+    return result.url
+  } catch {
+    const otherSources = await getOtherSource(musicInfo, true).catch(() => [])
+    if (!otherSources.length) throw new Error('no pic')
+    return getOnlineOtherSourcePicUrl({
+      musicInfos: [...otherSources],
+      onToggleSource,
+      isRefresh: false,
+      retryedSource: [musicInfo.source],
+    }).then(r => r.url)
+  }
+}
+
+/**
+ * 获取并组装歌词文本，失败返回空字符串
+ */
+const resolveLyricText = async(musicInfo: LX.Music.MusicInfoOnline, fallbackMusicInfo: LX.Music.MusicInfoOnline) => {
+  const targets = [musicInfo, fallbackMusicInfo]
+  for (const target of targets) {
+    if (isCancelled) return ''
+    try {
+      const { lyricInfo } = await handleGetOnlineLyricInfo({
+        musicInfo: target,
+        isRefresh: false,
+        allowToggleSource: false,
+        onToggleSource: () => {},
+      })
+      const content = buildLrcContent(lyricInfo)
+      if (content) return content
+    } catch {}
+  }
+  return ''
+}
+
+/**
+ * 批量下载整个歌单
+ */
+export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string) => {
+  if (batchDownloadState.isRunning) {
+    throw new Error('批量下载任务正在进行中')
+  }
+  isCancelled = false
+
+  const webdavEnable = settingState.setting['download.webdav.enable']
+  const webdavConfig: WebDAVConfig = {
+    url: settingState.setting['download.webdav.url'],
+    username: settingState.setting['download.webdav.username'],
+    password: settingState.setting['download.webdav.password'],
+  }
+  const isWebDAVReady = webdavEnable && !!webdavConfig.url
+
+  // 申请存储权限，失败直接报错返回
+  const granted = await requestStoragePermission()
+  if (!granted) {
+    updateBatchDownloadState({
+      isRunning: false,
+      isCancelled: false,
+      status: 'error',
+      errorMessage: global.i18n.t('batch_download_permission_denied'),
+    })
+    return
+  }
+
+  const playlistDirName = sanitizeName(listName || `${source}_${listId}`)
+  const localPlaylistDir = `${getBaseDir()}/${playlistDirName}`
+  try {
+    await ensureDir(localPlaylistDir)
+  } catch (err: any) {
+    updateBatchDownloadState({
+      isRunning: false,
+      isCancelled: false,
+      status: 'error',
+      errorMessage: `创建下载目录失败：${err?.message ?? err}`,
+    })
+    return
+  }
+
+  updateBatchDownloadState({
+    isRunning: true,
+    isCancelled: false,
+    playlistName: playlistDirName,
+    currentIndex: 0,
+    total: 0,
+    successCount: 0,
+    failCount: 0,
+    currentSong: '',
+    currentQuality: '',
+    currentStep: '',
+    lastWebDAVError: '',
+    status: 'loading',
+    errorMessage: '',
+  })
+
+  let list: LX.Music.MusicInfoOnline[] = []
+  try {
+    list = await getListDetailAll(source, listId, true)
+  } catch (err) {
+    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '获取歌单详情失败' })
+    throw err
+  }
+
+  if (!list.length) {
+    updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: '歌单内没有歌曲' })
+    return
+  }
+
+  updateBatchDownloadState({ total: list.length })
+
+  if (isWebDAVReady) {
+    try {
+      await mkcolDeep(webdavConfig, playlistDirName)
+    } catch (err: any) {
+      updateBatchDownloadState({ isRunning: false, status: 'error', errorMessage: err.message })
+      return
+    }
+
+    // 探针上传：先用一个小文件验证 WebDAV 写入是否可用，失败立即终止，避免整单白跑
+    updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_probe') })
+    const probeLocalPath = `${localPlaylistDir}/.webdav_probe_${Date.now()}.tmp`
+    const probeRemotePath = joinWebDAVPath(playlistDirName, probeLocalPath.split('/').pop()!)
+    try {
+      await RNFS.writeFile(probeLocalPath, 'webdav probe', 'utf8')
+      await uploadFile(webdavConfig, probeLocalPath, probeRemotePath)
+    } catch (err: any) {
+      let message = 'WebDAV 上传失败'
+      if (typeof err?.message == 'string' && err.message) message = err.message
+      updateBatchDownloadState({
+        isRunning: false,
+        status: 'error',
+        lastWebDAVError: message,
+        errorMessage: `${global.i18n.t('batch_download_webdav_error')}：${message}`,
+      })
+      try { await RNFS.unlink(probeLocalPath) } catch {}
+      return
+    }
+    // 探针成功，清理远程与本地临时文件
+    try { await deleteResource(webdavConfig, probeRemotePath) } catch {}
+    try { await RNFS.unlink(probeLocalPath) } catch {}
+  }
+
+  let webdavErrorCount = 0
+  const usedNames = new Set<string>()
+
+  for (let index = 0; index < list.length; index++) {
+    if (isCancelled) break
+    const musicInfo = list[index]
+    const baseName = buildUniqueName(sanitizeName(`${musicInfo.name} - ${musicInfo.singer}`), usedNames)
+    updateBatchDownloadState({
+      currentIndex: index + 1,
+      currentSong: `${musicInfo.name} - ${musicInfo.singer}`,
+      currentQuality: '',
+      currentStep: '',
+    })
+
+    try {
+      // 1. 解析音频地址（自动匹配音源 + 音质逐级递减）
+      const { url, quality, musicInfo: targetMusicInfo } = await resolveMusicUrl(musicInfo, () => {
+        updateBatchDownloadState({ currentSong: `${musicInfo.name} - ${musicInfo.singer}（切换音源中）` })
+      })
+      updateBatchDownloadState({ currentQuality: quality })
+
+      const lyricMusicInfo = targetMusicInfo.id == musicInfo.id ? musicInfo : targetMusicInfo
+
+      // 2. 下载封面（与音频同层）
+      let picUrl = ''
+      try {
+        picUrl = await resolvePicUrl(lyricMusicInfo, () => {})
+      } catch {}
+      if (picUrl && !isCancelled) {
+        try {
+          updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
+          const picPath = `${localPlaylistDir}/${baseName}.jpg`
+          const picResult = await downloadFile(picUrl, picPath).promise
+          if (picResult.statusCode >= 400) throw new Error(`封面下载失败(${picResult.statusCode})`)
+        } catch {}
+      }
+
+      if (isCancelled) break
+
+      // 3. 下载音频
+      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
+      const ext = QUALITY_EXT[quality] ?? '.mp3'
+      const audioPath = `${localPlaylistDir}/${baseName}${ext}`
+      const audioResult = await downloadFile(url, audioPath, { connectionTimeout: 15000, readTimeout: 60000 }).promise
+      if (audioResult.statusCode >= 400) throw new Error(`音频下载失败(${audioResult.statusCode})`)
+
+      // 4. 获取并写入歌词（.lrc，与音频同层）
+      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_lyric') })
+      let lyricText = ''
+      try {
+        lyricText = await resolveLyricText(musicInfo, lyricMusicInfo)
+      } catch {}
+      if (lyricText) {
+        try {
+          await RNFS.writeFile(`${localPlaylistDir}/${baseName}.lrc`, lyricText, 'utf8')
+        } catch {}
+      }
+
+      // 5. 上传 WebDAV（音频 + 封面 + 歌词，同样只有一层歌单目录）
+      if (isWebDAVReady) {
+        try {
+          const remoteBase = joinWebDAVPath(playlistDirName, baseName)
+          await uploadFile(webdavConfig, audioPath, `${remoteBase}${ext}`)
+          const coverPath = `${localPlaylistDir}/${baseName}.jpg`
+          if (await RNFS.exists(coverPath)) {
+            await uploadFile(webdavConfig, coverPath, `${remoteBase}.jpg`)
+          }
+          const lrcPath = `${localPlaylistDir}/${baseName}.lrc`
+          if (await RNFS.exists(lrcPath)) {
+            await uploadFile(webdavConfig, lrcPath, `${remoteBase}.lrc`)
+          }
+        } catch (err: any) {
+          webdavErrorCount++
+          // 记录首个上传错误详情（含 HTTP 状态码），透出到进度页便于定位
+          if (!batchDownloadState.lastWebDAVError) {
+            let message = 'WebDAV 上传失败'
+            if (typeof err?.message == 'string' && err.message) message = err.message
+            updateBatchDownloadState({
+              lastWebDAVError: `${musicInfo.name}：${message}`,
+            })
+          }
+          console.log('webdav upload failed:', musicInfo.name, err?.message)
+        }
+      }
+
+      updateBatchDownloadState({ successCount: batchDownloadState.successCount + 1, currentStep: '' })
+    } catch (err: any) {
+      if (err?.message == 'cancelled') break
+      console.log('batch download item failed:', musicInfo.name, err?.message)
+      updateBatchDownloadState({ failCount: batchDownloadState.failCount + 1, currentStep: '' })
+    }
+  }
+
+  const cancelled = isCancelled
+  updateBatchDownloadState({
+    isRunning: false,
+    isCancelled: cancelled,
+    currentStep: '',
+    status: 'done',
+    errorMessage: webdavErrorCount ? `WebDAV 上传失败 ${webdavErrorCount} 首` : '',
+  })
+}
