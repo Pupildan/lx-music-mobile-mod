@@ -8,6 +8,8 @@ import { btoa } from 'react-native-quick-base64'
  */
 
 const TIMEOUT = 30000
+// 上传大文件（无损音频）单独用长超时
+const UPLOAD_TIMEOUT = 600000
 
 export interface WebDAVConfig {
   url: string
@@ -34,7 +36,7 @@ export const joinWebDAVPath = (base: string, path: string) => {
   return cleanedPath ? `${cleanedBase}/${cleanedPath}` : cleanedBase
 }
 
-const xhrRequest = async(method: string, url: string, config: WebDAVConfig, body?: string) => {
+const xhrRequest = async(method: string, url: string, config: WebDAVConfig, body?: string, timeoutMs: number = TIMEOUT) => {
   return new Promise<{ status: number, statusText: string }>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open(method, url, true)
@@ -45,7 +47,7 @@ const xhrRequest = async(method: string, url: string, config: WebDAVConfig, body
       timeoutId = null
       xhr.abort()
       reject(new Error('WebDAV 请求超时'))
-    }, TIMEOUT)
+    }, timeoutMs)
     xhr.onload = () => {
       if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
       resolve({ status: xhr.status, statusText: xhr.statusText })
@@ -81,45 +83,23 @@ export const mkcolDeep = async(config: WebDAVConfig, path: string) => {
 }
 
 /**
- * 上传本地文件到 WebDAV（raw PUT，不使用 multipart）
+ * 上传本地文件到 WebDAV
+ * 读取本地文件为 base64，通过 XHR 以 raw body PUT 上传。
+ * （不使用 RNFS.uploadFiles：其 binaryStreamOnly 在部分设备原生层读本地文件会 ENOENT）
  */
 export const uploadFile = async(config: WebDAVConfig, localPath: string, remotePath: string) => {
+  let base64: string
+  try {
+    base64 = await RNFS.readFile(localPath, 'base64')
+  } catch (err: any) {
+    let message = '读取本地文件失败'
+    if (typeof err?.message == 'string' && err.message) message = `${message}: ${err.message}`
+    throw new Error(message)
+  }
   const url = joinUrl(config.url, remotePath)
-  const authHeader = getWebDAVAuthHeader(config)
-  const headers: Record<string, string> = {}
-  if (authHeader) headers.Authorization = authHeader
-  const uploader = RNFS.uploadFiles({
-    toUrl: url,
-    files: [{
-      name: 'file',
-      filename: remotePath.split('/').pop() ?? 'file',
-      filepath: localPath,
-      filetype: 'application/octet-stream',
-    }],
-    method: 'PUT',
-    binaryStreamOnly: true,
-    headers,
-  })
-  return new Promise<void>((resolve, reject) => {
-    let timeoutId: number | null = BackgroundTimer.setTimeout(() => {
-      timeoutId = null
-      try { RNFS.stopUpload(uploader.jobId) } catch {}
-      reject(new Error('WebDAV 上传超时'))
-    }, 600000)
-    uploader.promise.then(res => {
-      if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        resolve()
-        return
-      }
-      reject(new Error(`WebDAV 上传失败(${res.statusCode})`))
-    }).catch((err: any) => {
-      if (timeoutId != null) BackgroundTimer.clearTimeout(timeoutId)
-      let message = 'WebDAV 上传失败'
-      if (typeof err?.message == 'string' && err.message) message = err.message
-      reject(new Error(message))
-    })
-  })
+  const res = await xhrRequest('PUT', url, config, base64, UPLOAD_TIMEOUT)
+  if (res.status >= 200 && res.status < 300) return
+  throw new Error(`WebDAV 上传失败(${res.status})`)
 }
 
 /**
