@@ -37,10 +37,17 @@ const DrawerLayoutFixed = forwardRef<DrawerLayoutFixedType, Props>(({ visibleNav
 
   useImperativeHandle(ref, () => ({
     openDrawer() {
-      drawerLayoutRef.current?.openDrawer()
+      // 修复：容器宽度抖动 hack（onLayout 里 width-1 → 100%）进行中时打开抽屉，
+      // 原生 scrim 会先出现但抽屉面板宽度未就绪，导致界面变暗且卡死。
+      // 这里等容器布局稳定后再打开（双 rAF 确保跨过一次布局重排）。
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => { drawerLayoutRef.current?.openDrawer() })
+      })
     },
     closeDrawer() {
-      drawerLayoutRef.current?.closeDrawer()
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => { drawerLayoutRef.current?.closeDrawer() })
+      })
     },
     fixWidth() {
       fixDrawerWidth()
