@@ -12,6 +12,17 @@ interface StreamPipeResult {
 const { StreamPipe } = NativeModules as {
   StreamPipe: {
     pipe: (sourceUrl: string, webdavUrl: string, authHeader: string | null) => Promise<StreamPipeResult>
+    pipeWithMeta: (params: {
+      sourceUrl: string
+      webdavUrl: string
+      authHeader: string | null
+      title: string
+      artist: string
+      album: string
+      track: number
+      coverUrl: string | null
+      kind: 'mp3' | 'flac'
+    }) => Promise<StreamPipeResult>
   }
 }
 
@@ -157,6 +168,43 @@ export const pipeUrlToWebDAV = async(config: WebDAVConfig, sourceUrl: string, re
   const authHeader = getWebDAVAuthHeader(config)
   try {
     const res = await StreamPipe.pipe(sourceUrl, webdavUrl, authHeader)
+    if (res.sourceStatus < 200 || res.sourceStatus >= 300) {
+      throw new Error(`音源拉取失败(${res.sourceStatus})`)
+    }
+    if (res.webdavStatus < 200 || res.webdavStatus >= 300) {
+      throw new Error(`WebDAV 上传失败(${res.webdavStatus})`)
+    }
+  } catch (err: any) {
+    const msg: string | undefined = typeof err?.message === 'string' ? err.message : undefined
+    throw new Error(msg ?? '流式上传失败')
+  }
+}
+
+/**
+ * 带元数据的流式直传：边传边写 ID3v2/FLAC 标签 + 内嵌封面（原生层，零落盘）
+ */
+export const pipeUrlToWebDAVWithMeta = async(config: WebDAVConfig, sourceUrl: string, remotePath: string, meta: {
+  title: string
+  artist: string
+  album: string
+  track: number
+  coverUrl: string | null
+  kind: 'mp3' | 'flac'
+}) => {
+  const webdavUrl = joinUrl(config.url, remotePath)
+  const authHeader = getWebDAVAuthHeader(config)
+  try {
+    const res = await StreamPipe.pipeWithMeta({
+      sourceUrl,
+      webdavUrl,
+      authHeader,
+      title: meta.title,
+      artist: meta.artist,
+      album: meta.album,
+      track: meta.track,
+      coverUrl: meta.coverUrl,
+      kind: meta.kind,
+    })
     if (res.sourceStatus < 200 || res.sourceStatus >= 300) {
       throw new Error(`音源拉取失败(${res.sourceStatus})`)
     }

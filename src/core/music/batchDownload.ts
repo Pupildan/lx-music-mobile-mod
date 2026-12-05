@@ -8,7 +8,7 @@ import {
 } from '@/core/music/utils'
 import { downloadFile } from '@/utils/fs'
 import { requestStoragePermission, confirmDialog } from '@/utils/tools'
-import { mkcolDeep, pipeUrlToWebDAV, putBufferToWebDAV, putTextToWebDAV, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
+import { mkcolDeep, pipeUrlToWebDAVWithMeta, putBufferToWebDAV, putTextToWebDAV, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
 import settingState from '@/store/setting/state'
 import RNFS from 'react-native-fs'
 import batchDownloadState, { updateBatchDownloadState } from '@/store/batchDownload/state'
@@ -418,7 +418,7 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
         const coverRes = await fetch(coverUrl)
         if (coverRes.ok) {
           const coverBuf = await coverRes.arrayBuffer()
-          await putBufferToWebDAV(webdavConfig, coverBuf, joinWebDAVPath(playlistDirName, 'cover.jpg'), 'image/jpeg')
+          await putBufferToWebDAV(webdavConfig, coverBuf, joinWebDAVPath(playlistDirName, 'folder.jpg'), 'image/jpeg')
         }
       } catch (err: any) {
         console.log('playlist cover download failed:', err?.message)
@@ -472,10 +472,17 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
         }
         if (isCancelled) break
 
-        // 音频：从音源直接管道进 WebDAV（不写本地文件）
+        // 音频：从音源直接管道进 WebDAV（边传边写 ID3v2/FLAC 元数据 + 内嵌封面）
         updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
         try {
-          await pipeUrlToWebDAV(webdavConfig, url, `${remoteBase}${ext}`)
+          await pipeUrlToWebDAVWithMeta(webdavConfig, url, `${remoteBase}${ext}`, {
+            title: musicInfo.name,
+            artist: musicInfo.singer,
+            album: playlistDirName,
+            track: index + 1,
+            coverUrl: picUrl || null,
+            kind: ext == '.flac' ? 'flac' : 'mp3',
+          })
         } catch (err: any) {
           const msg: string | undefined = typeof err?.message === 'string' ? err.message : undefined
           throw new Error(msg ?? '音频上传失败')
@@ -662,9 +669,16 @@ export const startWebDAVListDownload = async(musicList: LX.Music.MusicInfo[]) =>
       }
       if (isCancelled) break
 
-      // 3. 音频：原生流式直传
+      // 3. 音频：原生流式直传（带元数据 + 内嵌封面）
       updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_audio') })
-      await pipeUrlToWebDAV(webdavConfig, url, `${remoteBase}${ext}`)
+      await pipeUrlToWebDAVWithMeta(webdavConfig, url, `${remoteBase}${ext}`, {
+        title: musicInfo.name,
+        artist: musicInfo.singer,
+        album: WEBDAV_LIST_DIR,
+        track: 0,
+        coverUrl: picUrl || null,
+        kind: ext == '.flac' ? 'flac' : 'mp3',
+      })
 
       // 4. 歌词：内存文本直传
       updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_lyric') })
