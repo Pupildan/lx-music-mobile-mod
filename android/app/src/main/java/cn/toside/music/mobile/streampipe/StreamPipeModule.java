@@ -204,20 +204,24 @@ public class StreamPipeModule extends ReactContextBaseJavaModule {
 
           // 5. 写元数据
           if (isFlac) {
-            // FLAC: 先写 "fLaC" + 原 STREAMINFO(0x00,长度34) 并把其 last-metadata 标志置 1
-            byte[] head = new byte[4 + 4 + 34];
-            head[0] = 'f'; head[1] = 'L'; head[2] = 'a'; head[3] = 'C';
-            int streamInfoLen = readFully(in, head, 4 + 4, 34, 0);
-            if (streamInfoLen < 34) throw new Exception("FLAC 头读取失败");
-            // STREAMINFO 块头：第4字节 0x00(非最后,类型0), 长度 34；改为 0x80(最后标志=1)
-            head[4] = (byte) 0x80;
-            out.write(head);
+            // FLAC 结构：fLaC(4) + 元数据块头(4) + 块内容...
+            // 原音源已是合法 FLAC，需：读 fLaC+STREAMINFO 块 → 改写 last 标志 → 追加我们的 Vorbis/PICTURE → 续传剩余音频
+            byte[] srcHead = new byte[42]; // fLaC(4) + 块头(4) + STREAMINFO(34)
+            int headLen = readFully(in, srcHead, 0, 42);
+            if (headLen < 42 || srcHead[0] != 'f' || srcHead[1] != 'L' || srcHead[2] != 'a' || srcHead[3] != 'C') {
+              throw new Exception("FLAC 头读取失败");
+            }
+            // 原 STREAMINFO 块头在 srcHead[4..7]，长度应为 34；把 last-metadata 标志置 1（后面还有我们的块，但我们的 PICTURE 块是最后一块，
+            // 所以这里 STREAMINFO 必须标为"非最后"=0x00，由 PICTURE 块(0x80)收尾）
+            srcHead[4] = (byte) 0x00; // 非最后，类型0(STREAMINFO)，长度保持 34
+            out.write(srcHead, 0, 42);
+
             // Vorbis Comment（非最后，除非没有 picture）
             if (flacVorbis != null) {
-              if (flacPicture != null) flacVorbis[0] = (byte) 0x00; // 非最后
+              flacVorbis[0] = (byte) (flacPicture != null ? 0x04 : 0x84); // 非最后(type4) 或 最后(0x80|type4)
               out.write(flacVorbis);
             }
-            if (flacPicture != null) out.write(flacPicture); // 已是最后块(0x80)
+            if (flacPicture != null) out.write(flacPicture); // 最后块(0x80 已设置)
           } else {
             // MP3: ID3v2 附加在文件头
             if (metaBytes != null) out.write(metaBytes);
@@ -247,7 +251,7 @@ public class StreamPipeModule extends ReactContextBaseJavaModule {
   }
 
   /** 从输入流尽可能读满 len 字节，返回实际读取数 */
-  private static int readFully(InputStream in, byte[] target, int offset, int len, int dummy) throws Exception {
+  private static int readFully(InputStream in, byte[] target, int offset, int len) throws Exception {
     int total = 0;
     while (total < len) {
       int r = in.read(target, offset + total, len - total);

@@ -47,7 +47,8 @@ public final class MetadataWriter {
       (byte) ((size >> 24) & 0xFF), (byte) ((size >> 16) & 0xFF),
       (byte) ((size >> 8) & 0xFF), (byte) (size & 0xFF)
     });
-    frame.write(0x00); // flags
+    frame.write(0x00); // flags 第1字节
+    frame.write(0x00); // flags 第2字节（ID3v2.3 帧头为 ID4+size4+flags2）
     frame.write(0x03); // UTF-8 编码
     frame.write(textBytes);
     out.write(frame.toByteArray());
@@ -146,7 +147,7 @@ public final class MetadataWriter {
     body.write(cover);
     byte[] bodyBytes = body.toByteArray();
     ByteArrayOutputStream out = new ByteArrayOutputStream();
-    out.write(0x80); // 最后一块 + 类型 6 = PICTURE
+    out.write(0x86); // last-metadata(0x80) + 类型6(PICTURE) = 0x86
     writeBE24(out, bodyBytes.length);
     out.write(bodyBytes);
     return out.toByteArray();
