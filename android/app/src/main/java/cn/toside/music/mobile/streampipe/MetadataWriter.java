@@ -1,6 +1,7 @@
 package cn.toside.music.mobile.streampipe;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -89,7 +90,7 @@ public final class MetadataWriter {
    * 注意：需把原 STREAMINFO 块的 last-metadata-block 标志改掉，由调用方处理。
    * 返回 { vorbisBytes, pictureBytes } 供流中依次写入。
    */
-  public static FlacMeta buildFlacMeta(String title, String artist, String album, int track, byte[] cover, String mime) {
+  public static FlacMeta buildFlacMeta(String title, String artist, String album, int track, byte[] cover, String mime) throws IOException {
     FlacMeta meta = new FlacMeta();
     meta.vorbisComment = buildVorbisComment(title, artist, album, track);
     if (cover != null && cover.length > 0) {
@@ -103,7 +104,7 @@ public final class MetadataWriter {
     public byte[] picture;
   }
 
-  private static byte[] buildVorbisComment(String title, String artist, String album, int track) {
+  private static byte[] buildVorbisComment(String title, String artist, String album, int track) throws IOException {
     List<String> tags = new ArrayList<>();
     if (title != null && !title.isEmpty()) tags.add("TITLE=" + title);
     if (artist != null && !artist.isEmpty()) tags.add("ARTIST=" + artist);
@@ -128,7 +129,7 @@ public final class MetadataWriter {
     return out.toByteArray();
   }
 
-  private static byte[] buildPictureBlock(byte[] cover, String mime) {
+  private static byte[] buildPictureBlock(byte[] cover, String mime) throws IOException {
     ByteArrayOutputStream body = new ByteArrayOutputStream();
     writeBE32(body, 3); // 图片类型：封面
     byte[] mimeBytes = mime.getBytes(StandardCharsets.UTF_8);
@@ -151,21 +152,21 @@ public final class MetadataWriter {
     return out.toByteArray();
   }
 
-  private static void writeLE32(ByteArrayOutputStream out, int v) {
+  private static void writeLE32(ByteArrayOutputStream out, int v) throws IOException {
     out.write(v & 0xFF);
     out.write((v >> 8) & 0xFF);
     out.write((v >> 16) & 0xFF);
     out.write((v >> 24) & 0xFF);
   }
 
-  private static void writeBE32(ByteArrayOutputStream out, int v) {
+  private static void writeBE32(ByteArrayOutputStream out, int v) throws IOException {
     out.write((v >> 24) & 0xFF);
     out.write((v >> 16) & 0xFF);
     out.write((v >> 8) & 0xFF);
     out.write(v & 0xFF);
   }
 
-  private static void writeBE24(ByteArrayOutputStream out, int v) {
+  private static void writeBE24(ByteArrayOutputStream out, int v) throws IOException {
     out.write((v >> 16) & 0xFF);
     out.write((v >> 8) & 0xFF);
     out.write(v & 0xFF);
