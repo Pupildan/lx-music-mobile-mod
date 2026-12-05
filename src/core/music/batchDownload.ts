@@ -411,22 +411,13 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
     // 探针成功，清理远程探针文件
     try { await deleteResource(webdavConfig, probeRemotePath) } catch {}
 
-    // 歌单封面：下载并直传到 <歌单名>/cover.jpg
-    if (coverUrl && !isCancelled) {
-      updateBatchDownloadState({ currentStep: global.i18n.t('batch_download_step_cover') })
-      try {
-        const coverRes = await fetch(coverUrl)
-        if (coverRes.ok) {
-          const coverBuf = await coverRes.arrayBuffer()
-          await putBufferToWebDAV(webdavConfig, coverBuf, joinWebDAVPath(playlistDirName, 'folder.jpg'), 'image/jpeg')
-        }
-      } catch (err: any) {
-        console.log('playlist cover download failed:', err?.message)
-      }
-    }
+    // 不再上传歌单封面 folder.jpg：实测飞牛/媒体库会用 folder.jpg 覆盖每首歌的内嵌封面，
+    // 导致整个文件夹所有歌显示同一张封面。封面靠每首歌内嵌的 APIC/PICTURE。
   }
 
   const usedNames = new Set<string>()
+  // TRACKNUMBER 用成功下载的连续序号：失败不占号，避免跳号
+  let successTrack = 0
 
   for (let index = 0; index < list.length; index++) {
     if (isCancelled) break
@@ -478,8 +469,8 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
           await pipeUrlToWebDAVWithMeta(webdavConfig, url, `${remoteBase}${ext}`, {
             title: musicInfo.name,
             artist: musicInfo.singer,
-            album: playlistDirName,
-            track: index + 1,
+            album: '', // 不写专辑标签：避免各媒体库把整个歌单误判成一张专辑
+            track: successTrack + 1, // 成功序号，失败不占号
             coverUrl: picUrl || null,
             kind: ext == '.flac' ? 'flac' : 'mp3',
           })
@@ -498,6 +489,7 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
           try { await putTextToWebDAV(webdavConfig, lyricText, `${remoteBase}.lrc`) } catch {}
         }
 
+        successTrack++
         updateBatchDownloadState({ successCount: batchDownloadState.successCount + 1, currentStep: '' })
         continue
       }
@@ -674,7 +666,7 @@ export const startWebDAVListDownload = async(musicList: LX.Music.MusicInfo[]) =>
       await pipeUrlToWebDAVWithMeta(webdavConfig, url, `${remoteBase}${ext}`, {
         title: musicInfo.name,
         artist: musicInfo.singer,
-        album: WEBDAV_LIST_DIR,
+        album: '', // 不写专辑标签，避免误判成一张专辑
         track: 0,
         coverUrl: picUrl || null,
         kind: ext == '.flac' ? 'flac' : 'mp3',
