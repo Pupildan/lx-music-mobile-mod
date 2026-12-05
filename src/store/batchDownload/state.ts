@@ -5,6 +5,15 @@ export interface BatchDownloadQueueItem {
   name: string
 }
 
+export interface BatchDownloadHistoryItem {
+  id: string
+  name: string
+  coverUrl?: string
+  time: number
+  successCount: number
+  failCount: number
+}
+
 export interface InitState {
   isRunning: boolean
   isCancelled: boolean
@@ -21,6 +30,8 @@ export interface InitState {
   lastWebDAVError: string
   /** 排队中等待下载的歌单列表 */
   queue: BatchDownloadQueueItem[]
+  /** 下载历史（已完成歌单，含封面/标题/时间/结果） */
+  history: BatchDownloadHistoryItem[]
   status: BatchDownloadStatus
   errorMessage: string
 }
@@ -38,6 +49,7 @@ const state: InitState = {
   currentStep: '',
   lastWebDAVError: '',
   queue: [],
+  history: [],
   status: 'idle',
   errorMessage: '',
 }

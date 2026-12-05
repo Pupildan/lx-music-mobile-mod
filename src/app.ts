@@ -54,6 +54,10 @@ void Promise.all([getFontSize(), windowSizeTools.init()]).then(async([fontSize])
 
     await navigations.pushHomeScreen().then(() => {
       void handlePushedHomeScreen()
+      // 恢复上次未完成的下载队列（退出软件后继续下载）
+      void import('@/core/music/batchDownload').then(({ resumeBatchDownloadQueue }) => {
+        void resumeBatchDownloadQueue()
+      })
     }).catch((err: any) => {
       void tipDialog({
         title: 'Error',

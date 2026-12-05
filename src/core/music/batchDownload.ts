@@ -7,11 +7,12 @@ import {
   getOnlineOtherSourcePicUrl,
 } from '@/core/music/utils'
 import { downloadFile } from '@/utils/fs'
-import { requestStoragePermission } from '@/utils/tools'
+import { requestStoragePermission, confirmDialog } from '@/utils/tools'
 import { mkcolDeep, pipeUrlToWebDAV, putBufferToWebDAV, putTextToWebDAV, joinWebDAVPath, deleteResource, type WebDAVConfig } from '@/utils/webdav'
 import settingState from '@/store/setting/state'
 import RNFS from 'react-native-fs'
 import batchDownloadState, { updateBatchDownloadState } from '@/store/batchDownload/state'
+import { addHistory, isPlaylistDownloaded, loadQueue, saveQueue, type PersistTask } from './batchDownloadStorage'
 
 
 // 音质优先级：从高到低逐级递减
@@ -223,47 +224,67 @@ const resolveLyricText = async(musicInfo: LX.Music.MusicInfoOnline, fallbackMusi
   return ''
 }
 
-interface BatchDownloadTask {
-  id: string
+interface BatchDownloadTask extends PersistTask {
   source: LX.OnlineSource
-  listId: string
-  listName: string
-  coverUrl?: string
 }
 
 // 下载队列（模块级内存，按入队顺序依次执行）
 const taskQueue: BatchDownloadTask[] = []
 // 当前正在执行的任务 id（用于重复入队判断）
 let currentTaskId: string | null = null
+// 队列调度是否已启动（防止重复拉起）
+let isQueueRunning = false
 
-export type BatchDownloadStartResult = 'started' | 'queued'
+export type BatchDownloadStartResult = 'started' | 'queued' | 'declined'
 
 const queueToState = () => taskQueue.map(t => ({ id: t.id, name: t.listName }))
+
+// 队列变更后持久化（退出软件后可恢复）
+const persistQueue = () => { void saveQueue([...taskQueue]) }
 
 /**
  * 下载整个歌单：空闲立即开始；正在下载则加入队列，当前任务完成后自动开始下一个
  */
 export const startBatchDownload = async(source: LX.OnlineSource, listId: string, listName: string, coverUrl?: string): Promise<BatchDownloadStartResult> => {
   const task: BatchDownloadTask = { id: `${source}__${listId}`, source, listId, listName, coverUrl }
-  if (batchDownloadState.isRunning) {
-    if (batchDownloadState.queue.some(item => item.id == task.id) || currentTaskId == task.id) {
-      throw new Error(global.i18n.t('batch_download_queue_duplicate'))
-    }
-    taskQueue.push(task)
-    updateBatchDownloadState({ queue: queueToState() })
-    return 'queued'
+  if (batchDownloadState.queue.some(item => item.id == task.id) || currentTaskId == task.id) {
+    throw new Error(global.i18n.t('batch_download_queue_duplicate'))
+  }
+  // 防重复：下载过的歌单先询问用户
+  if (await isPlaylistDownloaded(task.id)) {
+    const confirmed = await confirmDialog({
+      message: global.i18n.t('batch_download_redownload_tip', { name: listName }),
+      confirmButtonText: global.i18n.t('batch_download_start'),
+    })
+    if (!confirmed) return 'declined'
   }
   taskQueue.push(task)
+  persistQueue()
   updateBatchDownloadState({ queue: queueToState() })
+  if (batchDownloadState.isRunning) return 'queued'
   void runBatchDownloadQueue()
   return 'started'
+}
+
+/**
+ * 应用启动时调用：从持久化数据恢复未完成的下载队列并自动继续
+ */
+export const resumeBatchDownloadQueue = async() => {
+  if (isQueueRunning || batchDownloadState.isRunning) return
+  const saved = await loadQueue()
+  if (!saved.length) return
+  taskQueue.push(...saved.map(t => ({ ...t, source: t.source as LX.OnlineSource })))
+  persistQueue()
+  updateBatchDownloadState({ queue: queueToState() })
+  void runBatchDownloadQueue()
 }
 
 /**
  * 队列调度：依次执行排队中的歌单下载任务
  */
 const runBatchDownloadQueue = async() => {
-  if (batchDownloadState.isRunning) return
+  if (isQueueRunning) return
+  isQueueRunning = true
   isCancelled = false
   updateBatchDownloadState({ isRunning: true, isCancelled: false, status: 'loading', errorMessage: '' })
   while (taskQueue.length) {
@@ -271,14 +292,18 @@ const runBatchDownloadQueue = async() => {
     const task = taskQueue.shift()
     if (!task) break
     currentTaskId = task.id
+    persistQueue()
     updateBatchDownloadState({ queue: queueToState() })
     await runPlaylistDownloadTask(task)
     currentTaskId = null
+    persistQueue()
   }
   const cancelled = isCancelled
   isCancelled = false
   taskQueue.length = 0
   currentTaskId = null
+  isQueueRunning = false
+  persistQueue()
   updateBatchDownloadState({
     isRunning: false,
     isCancelled: cancelled,
@@ -508,6 +533,16 @@ const runPlaylistDownloadTask = async(task: BatchDownloadTask) => {
       updateBatchDownloadState({ failCount: batchDownloadState.failCount + 1, currentStep: '' })
     }
   }
+
+  // 写入下载历史（封面+标题展示用）
+  void addHistory({
+    id: task.id,
+    name: listName,
+    coverUrl,
+    time: Date.now(),
+    successCount: batchDownloadState.successCount,
+    failCount: batchDownloadState.failCount,
+  })
 
   updateBatchDownloadState({
     currentStep: '',

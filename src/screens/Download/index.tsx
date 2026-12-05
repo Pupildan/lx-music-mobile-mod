@@ -1,5 +1,6 @@
-import { memo, useCallback } from 'react'
-import { View, TouchableOpacity } from 'react-native'
+import { memo, useCallback, useEffect } from 'react'
+import { View, TouchableOpacity, ScrollView } from 'react-native'
+import Image from '@/components/common/Image'
 
 import { Icon } from '@/components/common/Icon'
 import Text from '@/components/common/Text'
@@ -15,6 +16,8 @@ import { scaleSizeH } from '@/utils/pixelRatio'
 import { pop } from '@/navigation'
 import { useBatchDownload } from '@/store/batchDownload/hook'
 import { cancelBatchDownload } from '@/core/music/batchDownload'
+import { loadHistory } from '@/core/music/batchDownloadStorage'
+import { updateBatchDownloadState } from '@/store/batchDownload/state'
 
 const HEADER_HEIGHT = scaleSizeH(_HEADER_HEIGHT)
 
@@ -25,6 +28,13 @@ export default memo(({ componentId }: {
   const theme = useTheme()
   const statusBarHeight = useStatusbarHeight()
   const info = useBatchDownload()
+
+  // 进入页面时读取下载历史
+  useEffect(() => {
+    void loadHistory().then(items => {
+      updateBatchDownloadState({ history: items })
+    })
+  }, [])
 
   const back = useCallback(() => {
     void pop(componentId)
@@ -102,6 +112,28 @@ export default memo(({ componentId }: {
             : null
         }
 
+        <Text style={styles.label} size={12} color={theme['c-font-label']}>{t('download_screen_history')}</Text>
+        {
+          info.history.length
+            ? <ScrollView style={styles.historyList}>
+                {
+                  info.history.map(item => (
+                    <View key={item.id} style={styles.historyItem}>
+                      <Image url={item.coverUrl} style={styles.historyCover} />
+                      <View style={styles.historyInfo}>
+                        <Text numberOfLines={1} size={13}>{item.name}</Text>
+                        <Text size={11} color={theme['c-font-label']}>
+                          {new Date(item.time).toLocaleString()} ·
+                          {t('download_screen_success', { success: item.successCount })} {t('download_screen_fail', { fail: item.failCount })}
+                        </Text>
+                      </View>
+                    </View>
+                  ))
+                }
+              </ScrollView>
+            : <Text style={styles.historyEmpty} size={12} color={theme['c-font-label']}>{t('download_screen_history_empty')}</Text>
+        }
+
         {
           info.errorMessage
             ? <Text style={styles.error} size={12} color={theme['c-button-background-active']}>{info.errorMessage}</Text>
@@ -173,6 +205,28 @@ const styles = createStyle({
   },
   queueItem: {
     marginTop: 4,
+  },
+  historyList: {
+    marginTop: 4,
+    maxHeight: 200,
+  },
+  historyItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingTop: 6,
+    paddingBottom: 6,
+  },
+  historyCover: {
+    width: 44,
+    height: 44,
+    borderRadius: 4,
+  },
+  historyInfo: {
+    flex: 1,
+    marginLeft: 10,
+  },
+  historyEmpty: {
+    marginTop: 6,
   },
   error: {
     marginTop: 10,
